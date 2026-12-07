@@ -10,7 +10,7 @@
 #
 # It's strongly recommended that you check this file into your version control system.
 
-ActiveRecord::Schema[8.0].define(version: 2026_12_03_121817) do
+ActiveRecord::Schema[8.0].define(version: 2026_12_07_065744) do
   create_table "activity_types", charset: "utf8mb4", collation: "utf8mb4_general_ci", force: :cascade do |t|
     t.string "name", null: false
     t.string "abbreviation", null: false
@@ -661,6 +661,25 @@ ActiveRecord::Schema[8.0].define(version: 2026_12_03_121817) do
     t.datetime "updated_at", null: false
     t.index ["task_id", "submission_timestamp"], name: "index_submission_histories_on_task_and_timestamp", unique: true
     t.index ["task_id"], name: "index_submission_histories_on_task_id"
+  end
+
+  create_table "submission_working_files", charset: "utf8mb4", collation: "utf8mb4_general_ci", force: :cascade do |t|
+    t.bigint "task_definition_id", null: false
+    t.bigint "project_id"
+    t.bigint "group_id"
+    t.string "upload_requirement_key", limit: 64, null: false
+    t.string "original_filename", null: false
+    t.string "content_type"
+    t.bigint "byte_size", null: false
+    t.string "sha256", limit: 64, null: false
+    t.string "previous_sha256", limit: 64
+    t.bigint "uploaded_by_id"
+    t.datetime "created_at", null: false
+    t.datetime "updated_at", null: false
+    t.index ["group_id", "task_definition_id", "upload_requirement_key"], name: "index_working_files_on_group_requirement", unique: true
+    t.index ["project_id", "task_definition_id", "upload_requirement_key"], name: "index_working_files_on_project_requirement", unique: true
+    t.index ["task_definition_id"], name: "index_submission_working_files_on_task_definition_id"
+    t.index ["uploaded_by_id"], name: "index_submission_working_files_on_uploaded_by_id"
   end
 
   create_table "task_comments", charset: "utf8mb4", collation: "utf8mb4_general_ci", force: :cascade do |t|
