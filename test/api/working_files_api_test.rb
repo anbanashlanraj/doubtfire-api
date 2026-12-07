@@ -1,0 +1,198 @@
+require 'test_helper'
+
+class WorkingFilesApiTest < ActiveSupport::TestCase
+  include Rack::Test::Methods
+  include TestHelpers::AuthHelper
+  include TestHelpers::JsonHelper
+  include TestHelpers::TestFileHelper
+
+  CODE_FILE = 'test_files/submissions/002-code.cs'.freeze
+  OTHER_CODE_FILE = 'test_files/submissions/MyGame.pas'.freeze
+  IMAGE_FILE = 'test_files/submissions/Swinburne.jpg'.freeze
+  PDF_FILE = 'test_files/submissions/00_question.pdf'.freeze
+
+  def app
+    Rails.application
+  end
+
+  def setup
+    @unit = FactoryBot.create(:unit, task_count: 0, student_count: 2, unenrolled_student_count: 0,
+                                     part_enrolled_student_count: 0, inactive_student_count: 0)
+    @task_definition = create_task_definition(@unit, 'WorkingFiles')
+    @project = @unit.active_projects.first
+  end
+
+  def create_task_definition(unit, abbreviation, group_set: nil)
+    TaskDefinition.create!(
+      unit_id: unit.id,
+      tutorial_stream: unit.tutorial_streams.first,
+      abbreviation: abbreviation,
+      name: abbreviation,
+      description: abbreviation,
+      weighting: 4,
+      target_grade: 0,
+      start_date: Time.zone.now - 1.week,
+      target_date: Time.zone.now + 1.week,
+      due_date: Time.zone.now + 2.weeks,
+      restrict_status_updates: false,
+      upload_requirements: [
+        { 'key' => 'file0', 'name' => 'Program', 'type' => 'code' },
+        { 'key' => 'file1', 'name' => 'Screenshot', 'type' => 'image' },
+        { 'key' => 'file2', 'name' => 'Report', 'type' => 'document' }
+      ],
+      plagiarism_warn_pct: 0.8,
+      is_graded: false,
+      max_quality_pts: 0,
+      group_set: group_set
+    )
+  end
+
+  def files_url(project = @project, task_definition = @task_definition)
+    "/api/projects/#{project.id}/task_def_id/#{task_definition.id}/working_files"
+  end
+
+  def put_file(key, path, type, project: @project, task_definition: @task_definition)
+    put "#{files_url(project, task_definition)}/#{key}", { file: upload_file(path, type) }
+  end
+
+  def task_for(project = @project, task_definition = @task_definition)
+    project.task_for_task_definition(task_definition)
+  end
+
+  def test_upload_saves_the_file_and_lists_it
+    add_auth_header_for(user: @project.student)
+
+    put_file('file0', CODE_FILE, 'text/plain')
+    assert_equal 200, last_response.status, last_response_body
+    assert_equal 'file0', last_response_body['key']
+    assert_equal '002-code.cs', last_response_body['filename']
+    assert last_response_body['changed_since_submission']
+    assert_equal @project.student.id, last_response_body['uploaded_by']['id']
+
+    working_file = task_for.working_files.find_by(upload_requirement_key: 'file0')
+    assert File.exist?(working_file.stored_path)
+    assert_equal Digest::SHA256.file(Rails.root.join(CODE_FILE)).hexdigest, working_file.sha256
+
+    get files_url
+    assert_equal 200, last_response.status
+    assert_equal(['file0'], last_response_body.map { |file| file['key'] })
+  end
+
+  def test_replacing_a_file_keeps_one_file_per_requirement
+    add_auth_header_for(user: @project.student)
+
+    put_file('file0', CODE_FILE, 'text/plain')
+    first_path = task_for.working_files.first.stored_path
+
+    put_file('file0', OTHER_CODE_FILE, 'text/plain')
+    assert_equal 200, last_response.status, last_response_body
+
+    working_files = task_for.working_files
+    assert_equal 1, working_files.count
+    assert_equal 'MyGame.pas', working_files.first.original_filename
+    assert File.exist?(working_files.first.stored_path)
+    assert_not File.exist?(first_path) unless first_path == working_files.first.stored_path
+  end
+
+  def test_images_are_converted_to_jpg_on_upload
+    add_auth_header_for(user: @project.student)
+
+    put_file('file1', IMAGE_FILE, 'image/jpeg')
+    assert_equal 200, last_response.status, last_response_body
+    assert_equal 'image/jpeg', last_response_body['content_type']
+    assert_equal 'Swinburne.jpg', last_response_body['filename']
+
+    working_file = task_for.working_files.find_by(upload_requirement_key: 'file1')
+    assert working_file.stored_path.end_with?('file1.jpg')
+    assert_equal Digest::SHA256.file(working_file.stored_path).hexdigest, working_file.sha256
+  end
+
+  def test_rejects_a_file_of_the_wrong_type
+    add_auth_header_for(user: @project.student)
+
+    put_file('file2', CODE_FILE, 'text/plain')
+    assert_equal 403, last_response.status
+    assert_match(/Report/, last_response_body['error'])
+    assert_equal 0, task_for.working_files.count
+  end
+
+  def test_rejects_an_unknown_upload_requirement
+    add_auth_header_for(user: @project.student)
+
+    put_file('file9', CODE_FILE, 'text/plain')
+    assert_equal 403, last_response.status
+    assert_match(/file9/, last_response_body['error'])
+  end
+
+  def test_rejects_a_file_over_the_size_limit
+    add_auth_header_for(user: @project.student)
+
+    Task.stub(:max_submission_file_size, 10) do
+      put_file('file0', CODE_FILE, 'text/plain')
+    end
+
+    assert_equal 403, last_response.status
+    assert_match(/file limit/, last_response_body['error'])
+    assert_equal 0, task_for.working_files.count
+  end
+
+  def test_downloads_a_saved_file
+    add_auth_header_for(user: @project.student)
+    put_file('file2', PDF_FILE, 'application/pdf')
+
+    get "#{files_url}/file2"
+    assert_equal 200, last_response.status
+    assert_equal File.binread(Rails.root.join(PDF_FILE)), last_response.body
+  end
+
+  def test_removes_one_file_or_all_files
+    add_auth_header_for(user: @project.student)
+    put_file('file0', CODE_FILE, 'text/plain')
+    put_file('file2', PDF_FILE, 'application/pdf')
+    stored_paths = task_for.working_files.map(&:stored_path)
+
+    delete_json "#{files_url}/file0"
+    assert_equal 200, last_response.status
+    assert_equal ['file2'], task_for.working_files.pluck(:upload_requirement_key)
+
+    delete_json files_url
+    assert_equal 200, last_response.status
+    assert_equal 0, task_for.working_files.count
+    stored_paths.each { |path| assert_not File.exist?(path) }
+  end
+
+  def test_another_student_cannot_upload_or_read
+    other_project = @unit.active_projects.second
+    add_auth_header_for(user: other_project.student)
+
+    put_file('file0', CODE_FILE, 'text/plain')
+    assert_equal 401, last_response.status
+
+    get files_url
+    assert_equal 401, last_response.status
+  end
+
+  def test_group_members_share_one_set_of_files
+    group_set = GroupSet.create!(name: 'WorkingFilesGroups', unit: @unit)
+    group = Group.create!(group_set: group_set, name: 'WorkingFilesGroup', tutorial: @unit.tutorials.first)
+    first_member = @unit.active_projects.first
+    second_member = @unit.active_projects.second
+    group.add_member(first_member)
+    group.add_member(second_member)
+    group_task_definition = create_task_definition(@unit, 'WorkingFilesGroup', group_set: group_set)
+
+    add_auth_header_for(user: first_member.student)
+    put_file('file0', CODE_FILE, 'text/plain', project: first_member, task_definition: group_task_definition)
+    assert_equal 200, last_response.status, last_response_body
+
+    add_auth_header_for(user: second_member.student)
+    get files_url(second_member, group_task_definition)
+    assert_equal 200, last_response.status
+    assert_equal(['file0'], last_response_body.map { |file| file['key'] })
+    assert_equal first_member.student.id, last_response_body.first['uploaded_by']['id']
+
+    working_file = SubmissionWorkingFile.find_by(task_definition: group_task_definition)
+    assert_equal group.id, working_file.group_id
+    assert_nil working_file.project_id
+  end
+end
