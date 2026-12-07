@@ -751,6 +751,19 @@ class Task < ApplicationRecord
     check_feedback && !system_transition
   end
 
+  # The files saved so far for this task's upload requirements. Group tasks share
+  # one set for the whole group, the same way they share one submission.
+  def working_files
+    if group_task?
+      current_group = group
+      return SubmissionWorkingFile.none if current_group.nil?
+
+      SubmissionWorkingFile.where(task_definition_id: task_definition_id, group_id: current_group.id)
+    else
+      SubmissionWorkingFile.where(task_definition_id: task_definition_id, project_id: project_id)
+    end
+  end
+
   def group
     return nil unless group_task?
 
