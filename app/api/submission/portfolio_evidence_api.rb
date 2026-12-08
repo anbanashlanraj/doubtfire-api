@@ -31,24 +31,8 @@ module Submission
     end
     post '/projects/:id/task_def_id/:task_definition_id/submission' do
       task = task_open_for_upload!
-      task_definition = task.task_definition
-
-      trigger = if params[:trigger] && params[:trigger].tr('"\'', '') == 'need_help'
-                  'need_help'
-                elsif params[:trigger] && params[:trigger].tr('"\'', '') == 'assess_in_portfolio'
-                  'assess_in_portfolio'
-                else
-                  'ready_for_feedback'
-                end
-
-
-      comment = params[:comment]
-      comment = comment.strip unless comment.nil?
-      if task_definition.assess_in_portfolio_only && comment.blank? && trigger == 'ready_for_feedback'
-        error!({ error: 'Please provide a comment requesting specific feedback on your submission.' }, 422)
-      end
-
-      task.add_text_comment(current_user, comment) if comment.present?
+      trigger = submission_trigger
+      add_submission_comment!(task, trigger)
 
       alignments = params[:alignment_data]
       upload_reqs = task.upload_requirements

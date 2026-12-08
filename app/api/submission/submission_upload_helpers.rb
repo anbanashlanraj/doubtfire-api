@@ -38,5 +38,22 @@ module Submission
 
       task
     end
+
+    # The status a submission asks for, from the request's trigger parameter.
+    def submission_trigger
+      trigger = params[:trigger]&.tr('"\'', '')
+      %w[need_help assess_in_portfolio].include?(trigger) ? trigger : 'ready_for_feedback'
+    end
+
+    # Add the submission's comment to the task, stopping the request if the task needs
+    # one and none was given.
+    def add_submission_comment!(task, trigger)
+      comment = params[:comment]&.strip
+      if task.task_definition.assess_in_portfolio_only && comment.blank? && trigger == 'ready_for_feedback'
+        error!({ error: 'Please provide a comment requesting specific feedback on your submission.' }, 422)
+      end
+
+      task.add_text_comment(current_user, comment) if comment.present?
+    end
   end
 end
