@@ -172,6 +172,84 @@ class WorkingFilesApiTest < ActiveSupport::TestCase
     assert_equal 401, last_response.status
   end
 
+  def upload_all_files
+    put_file('file0', CODE_FILE, 'text/plain')
+    put_file('file1', IMAGE_FILE, 'image/jpeg')
+    put_file('file2', PDF_FILE, 'application/pdf')
+  end
+
+  # Clear the queued submission, as if it had been processed, so the task can be submitted again.
+  def finish_processing(task)
+    FileUtils.rm_rf(FileHelper.student_work_dir(:new, task, false))
+  end
+
+  def test_submits_the_saved_files
+    add_auth_header_for(user: @project.student)
+    upload_all_files
+
+    post "#{files_url}/submit", { trigger: 'ready_for_feedback', comment: 'Please check my program' }
+    assert_equal 201, last_response.status, last_response_body
+
+    task = task_for.reload
+    assert_equal TaskStatus.ready_for_feedback, task.task_status
+    assert task.processing_pdf?
+    assert(task.working_files.none?(&:changed_since_submission?))
+    assert_equal 3, task.working_files.count
+  end
+
+  def test_refuses_to_submit_with_files_missing
+    add_auth_header_for(user: @project.student)
+    put_file('file0', CODE_FILE, 'text/plain')
+
+    post "#{files_url}/submit", { trigger: 'ready_for_feedback' }
+    assert_equal 422, last_response.status
+    assert_equal 'Upload Screenshot and Report before submitting this task.', last_response_body['error']
+    assert_not task_for.processing_pdf?
+  end
+
+  def test_fix_and_resubmit_needs_a_changed_file
+    add_auth_header_for(user: @project.student)
+    upload_all_files
+    post "#{files_url}/submit", { trigger: 'ready_for_feedback' }
+    assert_equal 201, last_response.status, last_response_body
+
+    task = task_for.reload
+    finish_processing(task)
+    task.update!(task_status: TaskStatus.fix_and_resubmit)
+
+    post "#{files_url}/submit", { trigger: 'ready_for_feedback' }
+    assert_equal 422, last_response.status
+    assert_match(/Replace at least one file/, last_response_body['error'])
+
+    put_file('file0', OTHER_CODE_FILE, 'text/plain')
+    post "#{files_url}/submit", { trigger: 'ready_for_feedback' }
+    assert_equal 201, last_response.status, last_response_body
+    assert_equal TaskStatus.ready_for_feedback, task.reload.task_status
+  end
+
+  def test_fills_saved_files_from_an_older_submission
+    add_auth_header_for(user: @project.student)
+    task = task_for
+    zip_path = task.zip_file_path_for_done_task
+    FileUtils.mkdir_p(File.dirname(zip_path))
+    Zip::File.open(zip_path, create: true) do |zip|
+      zip.add("#{task.id}/000-code.cs", Rails.root.join(CODE_FILE).to_s)
+      zip.add("#{task.id}/001-image.jpg", Rails.root.join(IMAGE_FILE).to_s)
+      zip.add("#{task.id}/002-document.pdf", Rails.root.join(PDF_FILE).to_s)
+    end
+
+    post "#{files_url}/from_last_submission"
+    assert_equal 201, last_response.status, last_response_body
+    assert_equal(%w[file0 file1 file2], last_response_body.map { |file| file['key'] })
+    assert(last_response_body.none? { |file| file['changed_since_submission'] })
+    assert_equal 'Report.pdf', last_response_body.last['filename']
+
+    # Seeding again leaves the saved files alone
+    put_file('file0', OTHER_CODE_FILE, 'text/plain')
+    post "#{files_url}/from_last_submission"
+    assert_equal 'MyGame.pas', task.working_files.find_by(upload_requirement_key: 'file0').original_filename
+  end
+
   def test_group_members_share_one_set_of_files
     group_set = GroupSet.create!(name: 'WorkingFilesGroups', unit: @unit)
     group = Group.create!(group_set: group_set, name: 'WorkingFilesGroup', tutorial: @unit.tutorials.first)
