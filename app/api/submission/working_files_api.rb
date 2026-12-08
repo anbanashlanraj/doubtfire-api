@@ -72,6 +72,49 @@ module Submission
       present working_file, with: Entities::SubmissionWorkingFileEntity
     end
 
+    desc 'Fill the saved files from the last submission, for tasks submitted before files were saved on upload'
+    post '/projects/:id/task_def_id/:task_definition_id/working_files/from_last_submission' do
+      task = task_open_for_upload!
+      SubmissionWorkingFile.seed_from_last_submission!(task)
+
+      present task.working_files.includes(:uploaded_by).order(:upload_requirement_key), with: Entities::SubmissionWorkingFileEntity
+    end
+
+    desc 'Submit the saved files, changing the task to the requested status'
+    params do
+      optional :contributions, type: JSON, desc: "Contribution details JSON, eg: [ { project_id: 1, pct:'0.44', pts: 4 }, ... ]"
+      optional :alignment_data, type: JSON, desc: "Data for task alignment, eg: [ { ilo_id: 1, rating: 5, rationale: 'Hello' }, ... ]"
+      optional :trigger, type: String, desc: 'Can be need_help to indicate upload is not a ready to mark submission'
+      optional :accepted_tii_eula, type: Boolean, desc: 'Whether or not the user has accepted the TII EULA as part of the submission.'
+      optional :comment, type: String, desc: 'Comment to be added together with the submission'
+    end
+    post '/projects/:id/task_def_id/:task_definition_id/working_files/submit' do
+      task = task_open_for_upload!
+      trigger = submission_trigger
+
+      missing = SubmissionWorkingFile.missing_requirement_names(task)
+      if missing.any?
+        error!({ error: "Upload #{missing.to_sentence} before submitting this task." }, 422)
+      end
+
+      if task.fix_and_resubmit? && !SubmissionWorkingFile.changed_since_submission?(task)
+        error!({ error: "Replace at least one file before resubmitting based on your tutor's feedback." }, 422)
+      end
+
+      add_submission_comment!(task, trigger)
+
+      begin
+        files = SubmissionWorkingFile.submission_files(task)
+        task.accept_submission(current_user, files, self, params[:contributions], trigger, params[:alignment_data], accepted_tii_eula: params[:accepted_tii_eula])
+      ensure
+        SubmissionWorkingFile.close_files(files)
+      end
+
+      SubmissionWorkingFile.mark_submitted!(task)
+
+      present task, with: Entities::TaskEntity, update_only: true
+    end
+
     desc 'Remove the file for one upload requirement'
     params do
       requires :key, type: String, desc: 'The upload requirement key, e.g. file0'

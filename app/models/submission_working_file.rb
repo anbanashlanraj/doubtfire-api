@@ -1,4 +1,5 @@
 require 'digest'
+require 'zip'
 
 # A file a student (or their group, for group tasks) has uploaded for one of a task's
 # upload requirements. Files are saved as soon as they are uploaded and stay between
@@ -53,6 +54,75 @@ class SubmissionWorkingFile < ApplicationRecord
     raise RejectedFile, "'#{name}' exceeds the #{max_size / 1_000_000}MB file limit. Try compressing or reformat and upload it again."
   end
 
+  # Names of the upload requirements that have no saved file yet, in requirement order.
+  def self.missing_requirement_names(task)
+    saved_keys = task.working_files.pluck(:upload_requirement_key)
+    task.upload_requirements.reject { |req| saved_keys.include?(req['key']) }.map { |req| req['name'] }
+  end
+
+  # True when at least one saved file differs from the task's last submission.
+  def self.changed_since_submission?(task)
+    task.working_files.any?(&:changed_since_submission?)
+  end
+
+  # The saved files in the shape Task#accept_submission expects, in upload requirement
+  # order. Each file is opened for reading: the caller must close them with close_files.
+  def self.submission_files(task)
+    saved = task.working_files.index_by(&:upload_requirement_key)
+
+    task.upload_requirements.map do |req|
+      working_file = saved.fetch(req['key'])
+      path = working_file.stored_path
+      {
+        id: req['key'],
+        name: req['name'],
+        type: req['type'] == 'archive' ? 'zip' : req['type'],
+        filename: "#{File.basename(working_file.original_filename, '.*')}#{File.extname(path)}",
+        'tempfile' => File.open(path, 'rb')
+      }
+    end
+  end
+
+  def self.close_files(files)
+    files&.each { |file| file['tempfile']&.close }
+  end
+
+  # Record the saved files as the ones just submitted, so the next resubmission can tell
+  # whether anything changed.
+  def self.mark_submitted!(task)
+    task.working_files.find_each do |working_file|
+      working_file.update!(previous_sha256: working_file.sha256)
+    end
+  end
+
+  # Fill an empty set of saved files from the task's last submission. Used for tasks
+  # submitted before files were saved on upload, so a resubmission still starts from
+  # them. Files are matched to requirements by their numbered name, e.g. 001-code.cpp.
+  def self.seed_from_last_submission!(task)
+    return if task.working_files.exists?
+
+    zip_path = task.zip_file_path_for_done_task
+    return unless zip_path && File.exist?(zip_path)
+
+    task.submission_lock_target.with_lock do
+      Zip::File.open(zip_path) do |zip|
+        zip.each { |entry| seed_entry!(task, entry) }
+      end
+    end
+  end
+
+  def self.seed_entry!(task, entry)
+    return if entry.name_is_directory?
+
+    index = File.basename(entry.name)[/\A(\d+)-/, 1]&.to_i
+    requirement = index && task.upload_requirements[index]
+    return if requirement.nil?
+
+    working_file = task.working_files.find_or_initialize_by(upload_requirement_key: requirement['key'])
+    working_file.assign_attributes(owner_attributes(task))
+    working_file.save_seeded!(entry, requirement)
+  end
+
   def self.owner_attributes(task)
     if task.group_task?
       { group: task.group, project: nil }
@@ -104,6 +174,24 @@ class SubmissionWorkingFile < ApplicationRecord
     self.byte_size = File.size(destination)
     self.sha256 = Digest::SHA256.file(destination).hexdigest
     self.uploaded_by = user
+    save!
+  end
+
+  # Save a file taken from the last submission's zip. It counts as unchanged.
+  def save_seeded!(entry, requirement)
+    FileUtils.mkdir_p(folder)
+    extension = File.extname(entry.name).downcase
+    destination = File.join(folder, "#{upload_requirement_key}#{extension}")
+    delete_stored_file
+    entry.extract(File.basename(destination), destination_directory: folder) { true }
+
+    name = requirement['name'].to_s
+    self.original_filename = name.downcase.end_with?(extension) ? name : "#{name}#{extension}"
+    self.content_type = Rack::Mime.mime_type(extension, 'application/octet-stream')
+    self.byte_size = File.size(destination)
+    self.sha256 = Digest::SHA256.file(destination).hexdigest
+    self.previous_sha256 = sha256
+    self.uploaded_by = nil
     save!
   end
 
