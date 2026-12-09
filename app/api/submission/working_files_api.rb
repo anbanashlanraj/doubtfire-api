@@ -31,12 +31,17 @@ module Submission
         error!({ error: "No file has been uploaded for '#{key}'" }, 404) if working_file.nil?
         working_file
       end
+
+      # The saved files, plus which requirements have a last submitted copy to restore.
+      def present_working_files(task)
+        present :files, task.working_files.includes(:uploaded_by).order(:upload_requirement_key), with: Entities::SubmissionWorkingFileEntity
+        present :previous_versions, SubmissionWorkingFile.previous_version_keys(task)
+      end
     end
 
     desc 'List the files saved so far towards the task\'s submission'
     get '/projects/:id/task_def_id/:task_definition_id/working_files' do
-      task = task_for_reading
-      present task.working_files.includes(:uploaded_by).order(:upload_requirement_key), with: Entities::SubmissionWorkingFileEntity
+      present_working_files(task_for_reading)
     end
 
     desc 'Download one saved file'
@@ -77,7 +82,23 @@ module Submission
       task = task_open_for_upload!
       SubmissionWorkingFile.seed_from_last_submission!(task)
 
-      present task.working_files.includes(:uploaded_by).order(:upload_requirement_key), with: Entities::SubmissionWorkingFileEntity
+      present_working_files(task)
+    end
+
+    desc 'Put back the file as it was last submitted, for one upload requirement'
+    params do
+      requires :key, type: String, desc: 'The upload requirement key, e.g. file0'
+    end
+    post '/projects/:id/task_def_id/:task_definition_id/working_files/:key/restore' do
+      task = task_open_for_upload!
+
+      begin
+        working_file = SubmissionWorkingFile.restore_previous!(task: task, key: params[:key])
+      rescue SubmissionWorkingFile::RejectedFile => e
+        error!({ error: e.message }, 404)
+      end
+
+      present working_file, with: Entities::SubmissionWorkingFileEntity
     end
 
     desc 'Submit the saved files, changing the task to the requested status'
