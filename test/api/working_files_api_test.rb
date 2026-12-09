@@ -75,7 +75,7 @@ class WorkingFilesApiTest < ActiveSupport::TestCase
 
     get files_url
     assert_equal 200, last_response.status
-    assert_equal(['file0'], last_response_body.map { |file| file['key'] })
+    assert_equal(['file0'], last_response_body['files'].map { |file| file['key'] })
   end
 
   def test_replacing_a_file_keeps_one_file_per_requirement
@@ -240,14 +240,90 @@ class WorkingFilesApiTest < ActiveSupport::TestCase
 
     post "#{files_url}/from_last_submission"
     assert_equal 201, last_response.status, last_response_body
-    assert_equal(%w[file0 file1 file2], last_response_body.map { |file| file['key'] })
-    assert(last_response_body.none? { |file| file['changed_since_submission'] })
-    assert_equal 'Report.pdf', last_response_body.last['filename']
+    assert_equal(%w[file0 file1 file2], last_response_body['files'].map { |file| file['key'] })
+    assert(last_response_body['files'].none? { |file| file['changed_since_submission'] })
+    assert_equal 'Report.pdf', last_response_body['files'].last['filename']
 
     # Seeding again leaves the saved files alone
     put_file('file0', OTHER_CODE_FILE, 'text/plain')
     post "#{files_url}/from_last_submission"
     assert_equal 'MyGame.pas', task.working_files.find_by(upload_requirement_key: 'file0').original_filename
+  end
+
+  def write_last_submission_zip(task, entries)
+    zip_path = task.zip_file_path_for_done_task
+    FileUtils.mkdir_p(File.dirname(zip_path))
+    Zip::File.open(zip_path, create: true) do |zip|
+      entries.each { |name, path| zip.add("#{task.id}/#{name}", Rails.root.join(path).to_s) }
+    end
+  end
+
+  def test_does_not_fill_saved_files_when_the_requirements_changed
+    add_auth_header_for(user: @project.student)
+    task = task_for
+    write_last_submission_zip(task, { '000-code.cs' => CODE_FILE, '001-image.jpg' => IMAGE_FILE })
+
+    post "#{files_url}/from_last_submission"
+    assert_equal 201, last_response.status, last_response_body
+    assert_empty last_response_body['files']
+    assert_equal 0, task.working_files.count
+  end
+
+  def test_restores_a_replaced_or_removed_file_from_the_last_submission
+    add_auth_header_for(user: @project.student)
+    upload_all_files
+    post "#{files_url}/submit", { trigger: 'ready_for_feedback' }
+    assert_equal 201, last_response.status, last_response_body
+    task = task_for.reload
+    finish_processing(task)
+    submitted_sha = task.working_files.find_by(upload_requirement_key: 'file0').sha256
+
+    # Replace by mistake, then undo
+    put_file('file0', OTHER_CODE_FILE, 'text/plain')
+    assert last_response_body['changed_since_submission']
+    post "#{files_url}/file0/restore"
+    assert_equal 201, last_response.status, last_response_body
+    assert_not last_response_body['changed_since_submission']
+    assert_equal submitted_sha, task.working_files.find_by(upload_requirement_key: 'file0').sha256
+
+    # Remove by mistake: the list still offers the submitted copy, and undo brings it back
+    delete_json "#{files_url}/file0"
+    get files_url
+    assert_not_includes last_response_body['files'].map { |file| file['key'] }, 'file0'
+    assert_includes last_response_body['previous_versions'], 'file0'
+
+    post "#{files_url}/file0/restore"
+    assert_equal 201, last_response.status, last_response_body
+    assert_equal submitted_sha, task.working_files.find_by(upload_requirement_key: 'file0').sha256
+  end
+
+  def test_restore_fails_when_nothing_was_submitted
+    add_auth_header_for(user: @project.student)
+
+    post "#{files_url}/file0/restore"
+    assert_equal 404, last_response.status
+    assert_match(/no submitted file/, last_response_body['error'])
+  end
+
+  def test_keeps_the_tar_gz_extension_of_archives
+    td = TaskDefinition.create!(
+      @task_definition.attributes.except('id', 'created_at', 'updated_at').merge(
+        'abbreviation' => 'WorkingFilesArchive',
+        'name' => 'WorkingFilesArchive',
+        'upload_requirements' => [{ 'key' => 'file0', 'name' => 'Code archive', 'type' => 'zip' }]
+      )
+    )
+    archive = Tempfile.new(['code', '.tar.gz'])
+    Zlib::GzipWriter.open(archive.path) { |gz| gz.write('not really a tar, but gzip data') }
+
+    add_auth_header_for(user: @project.student)
+    put "#{files_url(@project, td)}/file0", { file: Rack::Test::UploadedFile.new(archive.path, 'application/gzip', original_filename: 'code.tar.gz') }
+    assert_equal 200, last_response.status, last_response_body
+
+    working_file = task_for(@project, td).working_files.first
+    assert working_file.stored_path.end_with?('file0.tar.gz')
+  ensure
+    archive&.close!
   end
 
   def test_group_members_share_one_set_of_files
@@ -266,8 +342,8 @@ class WorkingFilesApiTest < ActiveSupport::TestCase
     add_auth_header_for(user: second_member.student)
     get files_url(second_member, group_task_definition)
     assert_equal 200, last_response.status
-    assert_equal(['file0'], last_response_body.map { |file| file['key'] })
-    assert_equal first_member.student.id, last_response_body.first['uploaded_by']['id']
+    assert_equal(['file0'], last_response_body['files'].map { |file| file['key'] })
+    assert_equal first_member.student.id, last_response_body['files'].first['uploaded_by']['id']
 
     working_file = SubmissionWorkingFile.find_by(task_definition: group_task_definition)
     assert_equal group.id, working_file.group_id
