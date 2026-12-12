@@ -4,6 +4,8 @@ module Entities
     expose :original_filename, as: :filename
     expose :content_type
     expose :byte_size
+    expose :sha256
+    expose :previous_sha256
     expose :changed_since_submission?, as: :changed_since_submission
     expose :updated_at, as: :uploaded_at
 
